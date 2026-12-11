@@ -98,6 +98,42 @@ class Module extends \Aurora\System\Module\AbstractModule
     }
 
     /**
+     * Encrypts a configured cPanel secret on first use and returns its plaintext value.
+     * Supports both global and tenant settings.
+     *
+     * @param string $sSecret
+     * @param string $sSecretName
+     * @param string $sHost
+     * @param string $sPort
+     * @param string $sUser
+     * @param int|null $iTenantId
+     * @return string
+     */
+    protected function getDecryptedCpanelSecret($sSecret, $sSecretName, $sHost, $sPort, $sUser, $iTenantId = null)
+    {
+        if ($sSecret === '' || $sSecret === null) {
+            return '';
+        }
+
+        if (!\Aurora\System\Utils::IsEncryptedValue($sSecret)) {
+            $bPrevState = \Aurora\System\Api::skipCheckUserRole(true);
+            try {
+                // Empty password means "keep the existing password"; token is updated independently.
+                if ($sSecretName === 'CpanelApiToken') {
+                    $this->Decorator()->UpdateSettings($sHost, $sPort, $sUser, '', $iTenantId, \Aurora\System\Utils::EncryptValue($sSecret));
+                } else {
+                    $this->Decorator()->UpdateSettings($sHost, $sPort, $sUser, \Aurora\System\Utils::EncryptValue($sSecret), $iTenantId);
+                }
+            } finally {
+                \Aurora\System\Api::skipCheckUserRole($bPrevState);
+            }
+            return $sSecret;
+        }
+
+        return \Aurora\System\Utils::DecryptValue($sSecret);
+    }
+
+    /**
      * Connects to cPanel. Uses main credentials if $iTenantId has not been passed, otherwise - tenant credentials to cPanel.
      * @param int $iTenantId
      * @return object
@@ -109,40 +145,37 @@ class Module extends \Aurora\System\Module\AbstractModule
             $sPort = $this->oModuleSettings->CpanelPort;
             $sUser = $this->oModuleSettings->CpanelUser;
             $sPassword = $this->oModuleSettings->CpanelPassword;
-            if ($sPassword && !\Aurora\System\Utils::IsEncryptedValue($sPassword)) {
-                $bPrevState = \Aurora\System\Api::skipCheckUserRole(true);
-                try {
-                    $this->Decorator()->UpdateSettings($sHost, $sPort, $sUser, \Aurora\System\Utils::EncryptValue($sPassword), null);
-                } finally {
-                    $bPrevState = \Aurora\System\Api::skipCheckUserRole($bPrevState);
-                }
-            } else {
-                $sPassword = \Aurora\System\Utils::DecryptValue($sPassword);
-            }
+            $sApiToken = $this->oModuleSettings->CpanelApiToken;
 
             $oAuthenticatedUser = \Aurora\System\Api::getAuthenticatedUser();
+            $oSettings = $this->oModuleSettings;
             if (\Aurora\System\Api::GetSettings()->GetValue('EnableMultiTenant') && $iTenantId !== 0 && $oAuthenticatedUser && $oAuthenticatedUser->Role === \Aurora\System\Enums\UserRole::SuperAdmin) {
-                $oSettings = $this->oModuleSettings;
                 $oTenant = \Aurora\System\Api::getTenantById($iTenantId);
-                $sHost = $oSettings->GetTenantValue($oTenant->Name, 'CpanelHost', '');
-                $sPort = $oSettings->GetTenantValue($oTenant->Name, 'CpanelPort', '');
-                $sUser = $oSettings->GetTenantValue($oTenant->Name, 'CpanelUser', '');
-                $sPassword = $oSettings->GetTenantValue($oTenant->Name, 'CpanelPassword', '');
-                if ($sPassword && !\Aurora\System\Utils::IsEncryptedValue($sPassword)) {
-                    if ($oSettings->IsTenantSettingsExists($oTenant->Name)) {
-                        $this->Decorator()->UpdateSettings($sHost, $sPort, $sUser, \Aurora\System\Utils::EncryptValue($sPassword), $iTenantId);
-                    }
-                } else {
-                    $sPassword = \Aurora\System\Utils::DecryptValue($sPassword);
+                if ($oTenant) {
+                    $sHost = $oSettings->GetTenantValue($oTenant->Name, 'CpanelHost', '');
+                    $sPort = $oSettings->GetTenantValue($oTenant->Name, 'CpanelPort', '');
+                    $sUser = $oSettings->GetTenantValue($oTenant->Name, 'CpanelUser', '');
+                    $sPassword = $oSettings->GetTenantValue($oTenant->Name, 'CpanelPassword', '');
+                    $sApiToken = $oSettings->GetTenantValue($oTenant->Name, 'CpanelApiToken', '');
                 }
             }
 
+            $sPassword = $this->getDecryptedCpanelSecret($sPassword, 'CpanelPassword', $sHost, $sPort, $sUser, ($iTenantId !== 0 ? $iTenantId : null));
+            $sApiToken = $this->getDecryptedCpanelSecret($sApiToken, 'CpanelApiToken', $sHost, $sPort, $sUser, ($iTenantId !== 0 ? $iTenantId : null));
+
+            $bUseApiToken = $sApiToken !== '' && $sUser !== 'root';
             $this->oCpanel[$iTenantId] = new \Gufy\CpanelPhp\Cpanel([
                 'host' => "https://" . $sHost . ":" . $sPort,
                 'username' => $sUser,
-                'auth_type' => 'password',
-                'password' => $sPassword,
+                // The gufy client only builds Basic/WHM auth itself. For a cPanel API token,
+                // use an otherwise-unused auth type and supply the documented cPanel header below.
+                'auth_type' => $bUseApiToken ? 'token' : 'password',
+                'password' => $bUseApiToken ? $sApiToken : $sPassword,
             ]);
+
+            if ($bUseApiToken) {
+                $this->oCpanel[$iTenantId]->setHeader('Authorization', 'cpanel ' . $sUser . ':' . $sApiToken);
+            }
 
             $this->oCpanel[$iTenantId]->setTimeout(30);
         }
@@ -825,98 +858,142 @@ class Module extends \Aurora\System\Module\AbstractModule
 
         if (0 < strlen($oAccount->IncomingPassword) && $oAccount->IncomingPassword !== $sPassword) {
             $cpanel_host = $this->oModuleSettings->CpanelHost;
+            $cpanel_port = $this->oModuleSettings->CpanelPort;
             $cpanel_user = $this->oModuleSettings->CpanelUser;
             $cpanel_pass = $this->oModuleSettings->CpanelPassword;
+            $cpanel_api_token = $this->oModuleSettings->CpanelApiToken;
             $cpanel_user0 = null;
-            if ($cpanel_pass && !\Aurora\System\Utils::IsEncryptedValue($cpanel_pass)) {
-                $bPrevState = \Aurora\System\Api::skipCheckUserRole(true);
-                try {
-                    $this->Decorator()->UpdateSettings($cpanel_host, $this->oModuleSettings->CpanelPort, $cpanel_user, \Aurora\System\Utils::EncryptValue($cpanel_pass), null);
-                } finally {
-                    $bPrevState = \Aurora\System\Api::skipCheckUserRole($bPrevState);
-                }
-            } else {
-                $cpanel_pass = \Aurora\System\Utils::DecryptValue($cpanel_pass);
-            }
 
             $oSettings = &\Aurora\System\Api::GetSettings();
             $oUser = \Aurora\System\Api::getUserById($oAccount->IdUser);
             $oTenant = $oUser instanceof \Aurora\Modules\Core\Models\User ? \Aurora\System\Api::getTenantById($oUser->IdTenant) : null;
+            $iTenantId = null;
+
             if ($oSettings->GetValue('EnableMultiTenant') && $oTenant instanceof \Aurora\Modules\Core\Models\Tenant) {
+                $iTenantId = $oTenant->Id;
                 $cpanel_host = $this->oModuleSettings->GetTenantValue($oTenant->Name, 'CpanelHost', '');
+                $cpanel_port = $this->oModuleSettings->GetTenantValue($oTenant->Name, 'CpanelPort', '');
                 $cpanel_user = $this->oModuleSettings->GetTenantValue($oTenant->Name, 'CpanelUser', '');
                 $cpanel_pass = $this->oModuleSettings->GetTenantValue($oTenant->Name, 'CpanelPassword', '');
-                if ($cpanel_pass && !\Aurora\System\Utils::IsEncryptedValue($cpanel_pass)) {
-                    if ($this->oModuleSettings->IsTenantSettingsExists($oTenant->Name)) {
-                        $bPrevState = \Aurora\System\Api::skipCheckUserRole(true);
-                        try {
-                            $this->Decorator()->UpdateSettings($cpanel_host, $this->oModuleSettings->GetTenantValue($oTenant->Name, 'CpanelPort'), $cpanel_user, \Aurora\System\Utils::EncryptValue($cpanel_pass), $oTenant->Id);
-                        } finally {
-                            $bPrevState = \Aurora\System\Api::skipCheckUserRole($bPrevState);
-                        }
-                    }
-                } else {
-                    $cpanel_pass = \Aurora\System\Utils::DecryptValue($cpanel_pass);
-                }
+                $cpanel_api_token = $this->oModuleSettings->GetTenantValue($oTenant->Name, 'CpanelApiToken', '');
             }
 
-            $email_user = urlencode($oAccount->Email);
-            $email_pass = urlencode($sPassword);
+            $cpanel_pass = $this->getDecryptedCpanelSecret($cpanel_pass, 'CpanelPassword', $cpanel_host, $cpanel_port, $cpanel_user, $iTenantId);
+            $cpanel_api_token = $this->getDecryptedCpanelSecret($cpanel_api_token, 'CpanelApiToken', $cpanel_host, $cpanel_port, $cpanel_user, $iTenantId);
+
+            $email_user = $oAccount->Email;
+            $email_pass = $sPassword;
             $sDomain = \MailSo\Base\Utils::GetDomainFromEmail($oAccount->Email);
 
+            // The legacy root-account branch uses WHM API 1 on port 2087. A cPanel
+            // account API token cannot authenticate WHM API 1, so retain Basic Auth there.
             if ($cpanel_user == 'root') {
-                $query = 'https://' . $cpanel_host . ':2087/json-api/listaccts?api.version=1&searchtype=domain&search=' . $sDomain;
+                $query = 'https://' . $cpanel_host . ':2087/json-api/listaccts?' . http_build_query([
+                    'api.version' => 1,
+                    'searchtype' => 'domain',
+                    'search' => $sDomain,
+                ]);
 
                 $curl = curl_init();
-                // Intentionally disabled: cPanel control panels commonly run with self-signed certificates.
                 curl_setopt($curl, CURLOPT_SSL_VERIFYPEER, 0);
                 curl_setopt($curl, CURLOPT_SSL_VERIFYHOST, 0);
                 curl_setopt($curl, CURLOPT_HEADER, 0);
                 curl_setopt($curl, CURLOPT_RETURNTRANSFER, 1);
-                $header[0] = 'Authorization: Basic ' . base64_encode($cpanel_user . ':' . $cpanel_pass) . "\n\r";
-                curl_setopt($curl, CURLOPT_HTTPHEADER, $header);
+                curl_setopt($curl, CURLOPT_HTTPAUTH, CURLAUTH_BASIC);
+                curl_setopt($curl, CURLOPT_USERPWD, $cpanel_user . ':' . $cpanel_pass);
                 curl_setopt($curl, CURLOPT_URL, $query);
                 $result = curl_exec($curl);
-                if ($result == false) {
-                    \Aurora\System\Api::Log('curl_exec threw error "' . curl_error($curl) . '" for ' . $query);
+                $httpCode = curl_getinfo($curl, CURLINFO_HTTP_CODE);
+                if ($result === false || $httpCode < 200 || $httpCode >= 300) {
+                    \Aurora\System\Api::Log('cPanel WHM listaccts request failed; HTTP status ' . $httpCode . '; cURL error: ' . curl_error($curl));
+                    curl_close($curl);
                     throw new ApiException(Notifications::CanNotChangePassword);
-                } else {
-                    \Aurora\System\Api::Log('..:: QUERY0 ::.. ' . $query);
-                    $json_res = json_decode($result, true);
-                    \Aurora\System\Api::Log('..:: RESULT0 ::.. ' . $result);
-                    if (isset($json_res['data']['acct'][0]['user'])) {
-                        $cpanel_user0 = $json_res['data']['acct'][0]['user'];
-                        \Aurora\System\Api::Log('..:: USER ::.. ' . $cpanel_user0);
-                    }
                 }
-                $query = 'https://' . $cpanel_host . ':2087/json-api/cpanel?cpanel_jsonapi_user=' . $cpanel_user0 . '&cpanel_jsonapi_module=Email&cpanel_jsonapi_func=passwdpop&cpanel_jsonapi_apiversion=2&email=' . $email_user . '&password=' . $email_pass . '&domain=' . $sDomain;
+                curl_close($curl);
+
+                $json_res = json_decode($result, true);
+                if (isset($json_res['data']['acct'][0]['user'])) {
+                    $cpanel_user0 = $json_res['data']['acct'][0]['user'];
+                }
+                if (!$cpanel_user0) {
+                    \Aurora\System\Api::Log('cPanel WHM listaccts response did not contain an account username.');
+                    throw new ApiException(Notifications::CanNotChangePassword);
+                }
+
+                $query = 'https://' . $cpanel_host . ':2087/json-api/cpanel?' . http_build_query([
+                    'cpanel_jsonapi_user' => $cpanel_user0,
+                    'cpanel_jsonapi_module' => 'Email',
+                    'cpanel_jsonapi_func' => 'passwdpop',
+                    'cpanel_jsonapi_apiversion' => 2,
+                    'email' => $email_user,
+                    'password' => $email_pass,
+                    'domain' => $sDomain,
+                ]);
+                $header = [];
+                $bUseApiToken = false;
             } else {
-                $query = 'https://' . $cpanel_host . ':2083/execute/Email/passwd_pop?email=' . $email_user . '&password=' . $email_pass . '&domain=' . $sDomain;
+                $query = 'https://' . $cpanel_host . ':' . $cpanel_port . '/execute/Email/passwd_pop?' . http_build_query([
+                    'email' => $email_user,
+                    'password' => $email_pass,
+                    'domain' => $sDomain,
+                ]);
+                $bUseApiToken = $cpanel_api_token !== '';
+                $header = $bUseApiToken
+                    ? ['Authorization: cpanel ' . $cpanel_user . ':' . $cpanel_api_token]
+                    : [];
             }
 
             $curl = curl_init();
-            // Intentionally disabled: cPanel control panels commonly run with self-signed certificates.
             curl_setopt($curl, CURLOPT_SSL_VERIFYPEER, 0);
             curl_setopt($curl, CURLOPT_SSL_VERIFYHOST, 0);
             curl_setopt($curl, CURLOPT_HEADER, 0);
             curl_setopt($curl, CURLOPT_RETURNTRANSFER, 1);
-            $header[0] = 'Authorization: Basic ' . base64_encode($cpanel_user . ':' . $cpanel_pass) . "\n\r";
-            curl_setopt($curl, CURLOPT_HTTPHEADER, $header);
+            curl_setopt($curl, CURLOPT_FOLLOWLOCATION, false);
+            if ($cpanel_user == 'root' || !$bUseApiToken) {
+                curl_setopt($curl, CURLOPT_HTTPAUTH, CURLAUTH_BASIC);
+                curl_setopt($curl, CURLOPT_USERPWD, $cpanel_user . ':' . $cpanel_pass);
+            } else {
+                $header[] = 'Accept: application/json';
+                curl_setopt($curl, CURLOPT_HTTPHEADER, $header);
+            }
             curl_setopt($curl, CURLOPT_URL, $query);
             $result = curl_exec($curl);
-            if ($result === false) {
-                \Aurora\System\Api::Log('curl_exec threw error "' . curl_error($curl) . '" for ' . $query);
+            $httpCode = curl_getinfo($curl, CURLINFO_HTTP_CODE);
+            $contentType = curl_getinfo($curl, CURLINFO_CONTENT_TYPE);
+            if ($result === false || $httpCode < 200 || $httpCode >= 300) {
+                \Aurora\System\Api::Log('cPanel password-change request failed; HTTP status ' . $httpCode . '; Content-Type: ' . $contentType . '; cURL error: ' . curl_error($curl));
+                curl_close($curl);
                 throw new ApiException(Notifications::CanNotChangePassword);
+            }
+            curl_close($curl);
+
+            $json_res = json_decode($result, true);
+            if (!is_array($json_res)) {
+                \Aurora\System\Api::Log('cPanel password-change request returned a non-JSON response.');
+                throw new ApiException(Notifications::CanNotChangePassword);
+            }
+
+            // UAPI returns status=1 on success. The legacy root branch uses
+            // WHM API 1 / cPanel API 2 and reports status under cpanelresult.
+            if ($cpanel_user == 'root') {
+                $iApiStatus = isset($json_res['cpanelresult']['data']['result'][0]['status'])
+                    ? (int) $json_res['cpanelresult']['data']['result'][0]['status']
+                    : 0;
             } else {
-                \Aurora\System\Api::Log('..:: QUERY ::.. ' . $query);
-                $json_res = json_decode($result, true);
-                \Aurora\System\Api::Log('..:: RESULT ::.. ' . $result);
-                if ((isset($json_res['errors'])) && ($json_res['errors'] !== null)) {
+                $iApiStatus = isset($json_res['status']) ? (int) $json_res['status'] : 0;
+            }
+
+            if ($iApiStatus === 1) {
+                $bResult = true;
+            } else {
+                $sErrorText = '';
+                if (isset($json_res['errors'])) {
                     $sErrorText = is_string($json_res['errors']) ? $json_res['errors'] : (is_array($json_res['errors']) && isset($json_res['errors'][0]) ? $json_res['errors'][0] : '');
-                    throw new ApiException(Notifications::CanNotChangePassword, null, $sErrorText);
-                } else {
-                    $bResult = true;
+                } elseif (isset($json_res['cpanelresult']['error'])) {
+                    $sErrorText = $json_res['cpanelresult']['error'];
                 }
+                \Aurora\System\Api::Log('cPanel password-change API did not report success. ' . $sErrorText);
+                throw new ApiException(Notifications::CanNotChangePassword, null, $sErrorText);
             }
         }
 
@@ -1472,6 +1549,7 @@ class Module extends \Aurora\System\Module\AbstractModule
                         'CpanelPort' => $oSettings->CpanelPort,
                         'CpanelUser' => $oSettings->CpanelUser,
                         'CpanelHasPassword' => $oSettings->CpanelPassword !== '',
+                        'CpanelHasApiToken' => $oSettings->CpanelApiToken !== '',
                         'AllowAliases' => $oSettings->AllowAliases,
                         'AllowCreateDeleteAccountOnCpanel' => $oSettings->AllowCreateDeleteAccountOnCpanel,
                     ];
@@ -1486,6 +1564,7 @@ class Module extends \Aurora\System\Module\AbstractModule
                         'CpanelPort' => $oSettings->GetTenantValue($oTenant->Name, 'CpanelPort', ''),
                         'CpanelUser' => $oSettings->GetTenantValue($oTenant->Name, 'CpanelUser', ''),
                         'CpanelHasPassword' => $oSettings->GetTenantValue($oTenant->Name, 'CpanelPassword', '') !== '',
+                        'CpanelHasApiToken' => $oSettings->GetTenantValue($oTenant->Name, 'CpanelApiToken', '') !== '',
                     ];
                 }
             }
@@ -1501,10 +1580,11 @@ class Module extends \Aurora\System\Module\AbstractModule
      * @param string $CpanelUser
      * @param int $CpanelPassword
      * @param int|null $TenantId
+     * @param string|null $CpanelApiToken Pass null to leave unchanged, empty string to clear.
      *
      * @return boolean
      */
-    public function UpdateSettings($CpanelHost, $CpanelPort, $CpanelUser, $CpanelPassword, $TenantId = null)
+    public function UpdateSettings($CpanelHost, $CpanelPort, $CpanelUser, $CpanelPassword, $TenantId = null, $CpanelApiToken = null)
     {
         $result = false;
 
@@ -1525,7 +1605,12 @@ class Module extends \Aurora\System\Module\AbstractModule
                 if ($CpanelPassword !== '') {
                     $aValues['CpanelPassword'] = $CpanelPassword;
                 } else {
-                    $aValues['CpanelPassword'] =  $oSettings->GetTenantValue($oTenant->Name, 'CpanelPassword');
+                    $aValues['CpanelPassword'] = $oSettings->GetTenantValue($oTenant->Name, 'CpanelPassword');
+                }
+                if ($CpanelApiToken !== null) {
+                    $aValues['CpanelApiToken'] = $CpanelApiToken;
+                } else {
+                    $aValues['CpanelApiToken'] = $oSettings->GetTenantValue($oTenant->Name, 'CpanelApiToken', '');
                 }
                 $result = $oSettings->SaveTenantSettings($oTenant->Name, $aValues);
             }
@@ -1537,6 +1622,9 @@ class Module extends \Aurora\System\Module\AbstractModule
             $oSettings->CpanelUser = $CpanelUser;
             if ($CpanelPassword !== '') {
                 $oSettings->CpanelPassword = $CpanelPassword;
+            }
+            if ($CpanelApiToken !== null) {
+                $oSettings->CpanelApiToken = $CpanelApiToken;
             }
             $result = $oSettings->Save();
         }

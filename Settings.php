@@ -15,6 +15,7 @@ use Aurora\System\SettingsProperty;
  * @property string $CpanelPort
  * @property string $CpanelUser
  * @property string $CpanelPassword
+ * @property string $CpanelApiToken
  * @property int $UserDefaultQuotaMB
  * @property array $SupportedServers
  * @property bool $AllowCreateDeleteAccountOnCpanel
@@ -56,6 +57,12 @@ class Settings extends \Aurora\System\Module\Settings
                 "string",
                 null,
                 "Password of the account used for integration with cPanel server",
+            ),
+            "CpanelApiToken" => new SettingsProperty(
+                "",
+                "string",
+                null,
+                "API token of the cPanel account used for integration with cPanel server; takes precedence over password authentication",
             ),
             "UserDefaultQuotaMB" => new SettingsProperty(
                 1,
